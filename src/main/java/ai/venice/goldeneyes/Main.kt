@@ -1,0 +1,82 @@
+package ai.venice.goldeneyes
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.io.File
+
+object Log {
+    private val _l = MutableStateFlow<List<String>>(emptyList())
+    val lines = _l
+    @Synchronized fun d(m: String) { _l.value = (_l.value + m).takeLast(300) }
+    @Synchronized fun clear() { _l.value = emptyList() }
+}
+
+data class Target(val pkg: String, val label: String, val apk: String)
+data class Options(val target: Target, val script: String, val stealth: Int, val delay: Int, val install: Boolean = true)
+
+enum class Stage(val label: String) {
+    PREPARE("reading the apk"),
+    MANIFEST("patching manifest"),
+    DEX("injecting the loader"),
+    LIB("embedding the gadget"),
+    BUILD("rebuilding the apk"),
+    SIGN("signing"),
+    VERIFY("checking the signature"),
+    SAVE("saving"),
+    DONE("done")
+}
+
+data class Progress(val stage: Stage, val fraction: Float, val note: String = "")
+
+fun hexToBytes(h: String): ByteArray? {
+    val s = h.trim()
+    if (s.isEmpty() || s.length % 2 != 0 || !s.matches(Regex("[0-9a-fA-F]+"))) return null
+    return runCatching { s.chunked(2).map { c -> c.toInt(16).toByte() }.toByteArray() }.getOrNull()
+}
+
+fun certFile(ctx: Context, pkg: String): File = File(ctx.filesDir, "origcert-$pkg.hex")
+
+// Adds the hiding guard to every script. The store certificate is optional:
+// it is read from the game's apk the first time it is needed and cached, and
+// only the signature probe uses it. Missing certificate never drops hiding.
+fun guardFor(ctx: Context, pkg: String, apk: String, script: String, delay: Int, stealth: Int = 1, fullJava: Boolean = true): String {
+    val cached = runCatching { certFile(ctx, pkg).readText() }.getOrNull()?.let { hexToBytes(it) }
+    val found = cached ?: runCatching {
+        if (apk.isBlank()) null else originalCert(File(apk))
+    }.getOrNull()?.also { c ->
+        runCatching { certFile(ctx, pkg).writeText(c.joinToString("") { "%02x".format(it) }) }
+    } ?: runCatching {
+        File(ctx.filesDir, "origcert.hex").readText()
+    }.getOrNull()?.let { hexToBytes(it) }
+    return guardScript(pkg, found ?: ByteArray(0), delay, stealth, fullJava) + "\n" + script
+}
+
+// True when the installed copy is signed with our generated key.
+fun patchedInstalled(ctx: Context, pkg: String): Boolean = runCatching {
+    val want = runCatching { File(ctx.filesDir, "ge.crt").readBytes() }.getOrNull()
+        ?: return@runCatching false
+    val si = ctx.packageManager
+        .getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo
+        ?: return@runCatching false
+    val got = ArrayList<ByteArray>()
+    if (si.hasMultipleSigners()) {
+        si.apkContentsSigners?.forEach { got += it.toByteArray() }
+    } else {
+        si.signingCertificateHistory?.forEach { got += it.toByteArray() }
+    }
+    got.any { it.contentEquals(want) }
+}.getOrDefault(false)
+
+// ------------------------------------------------------------------ activity
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Runtime.restore(this)
+        runCatching { seedPresets(this) }
+        setContent { App(this) }
+    }
+}
