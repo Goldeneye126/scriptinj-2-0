@@ -1,0 +1,33 @@
+name: Copy project source
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/copy-source.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+      - name: Copy files from the source repo
+        run: |
+          set -e
+          git clone --depth 1 --branch main https://github.com/goldseye/scriptinj-.git /tmp/source
+          rsync -a --exclude='.git' /tmp/source/ ./
+          rm -f .git-init-tmp
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'Already in sync'
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Upload full project source (v2.0.1)'
+            git push
+          fi
