@@ -1,0 +1,139 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: sdk check
+        run: |
+          set -euo pipefail
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          ls "$ANDROID_HOME/platforms" 2>/dev/null || true
+          test -d "$ANDROID_HOME/platforms/android-35" \
+            || echo "::warning::platform 35 not preinstalled, compileSdk 35 may fail"
+
+      - name: fetch binaries
+        env:
+          PIN: "17.31.1"
+          WANT: ${{ vars.GADGET_SHA256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p src/main/assets
+
+          grab() {
+            local repo="$1" asset="$2" out="$3"
+            local url="https://github.com/$repo/releases/download/$PIN/$asset"
+            if ! curl -fsSL -o part.xz "$url"; then
+              echo "::error::$repo has no $asset at tag $PIN"
+              echo "available assets:"
+              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/$repo/releases/tags/$PIN" \
+                | grep -o '"name": *"[^"]*"' | head -40 || true
+              exit 1
+            fi
+            xz -dk part.xz
+            mv part "src/main/assets/$out"
+            rm -f part.xz part
+            test -s "src/main/assets/$out"
+          }
+
+          grab zer0def/undetected-frida "undetected-frida-gadget-${PIN}-android-arm64.so.xz" unityext.so
+          if [ -n "${WANT:-}" ]; then
+            GOT=$(sha256sum src/main/assets/unityext.so | cut -d' ' -f1)
+            echo "gadget sha256 $GOT"
+            if [ "$GOT" != "$WANT" ]; then
+              echo "::error::gadget hash mismatch, expected $WANT got $GOT"
+              exit 1
+            fi
+          fi
+
+          grab frida/frida "frida-server-${PIN}-android-arm64.xz" frida-server
+
+          if curl -fsSL -o i.xz \
+              "https://github.com/frida/frida/releases/download/$PIN/frida-inject-${PIN}-android-arm64.xz"; then
+            xz -dk i.xz
+            mv i src/main/assets/frida-inject
+            rm -f i.xz i
+            test -s src/main/assets/frida-inject
+            echo "all three binaries from $PIN"
+          else
+            rm -f i.xz
+            echo "::warning::frida $PIN has no frida-inject asset"
+          fi
+          ls -l src/main/assets
+
+      - name: sign config
+        id: sign
+        env:
+          KS: ${{ secrets.GE_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KS:-}" ]; then
+            echo "$KS" | base64 -d > "$GITHUB_WORKSPACE/ge-release.jks"
+            echo "GE_STORE_FILE=$GITHUB_WORKSPACE/ge-release.jks" >> "$GITHUB_ENV"
+            echo "task=assembleRelease" >> "$GITHUB_OUTPUT"
+          else
+            echo "no keystore secret, building debug"
+            echo "task=assembleDebug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: build
+        env:
+          GE_STORE_PASSWORD: ${{ secrets.GE_STORE_PASSWORD }}
+          GE_KEY_ALIAS: ${{ secrets.GE_KEY_ALIAS }}
+          GE_KEY_PASSWORD: ${{ secrets.GE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TASK="${{ steps.sign.outputs.task }}"
+          test -n "$TASK"
+          echo "building $TASK"
+          ./gradlew --version
+          ./gradlew "$TASK" --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: publish log
+        if: failure() && vars.RELAY != ''
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if [ -f build.log ]; then tail -c 300000 build.log > /tmp/out.log
+          else echo "failed before the build step produced output" > /tmp/out.log; fi
+          curl -fsS -X POST "${{ vars.RELAY }}/log?k=${{ secrets.RELAY_KEY }}" --data-binary @/tmp/out.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: goldeneyes-executor
+          path: build/outputs/apk
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: hash
+        if: always()
+        run: |
+          find build/outputs/apk -name '*.apk' -exec sha256sum {} + || echo "no apk to hash"
